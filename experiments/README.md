@@ -1,6 +1,7 @@
 # AdaSUSS：闭环 BDP 瞄准与软着陆慢启动实验
 
-> 原始上游仓库：[https://github.com/SUSSdeveloper/SUSSprg](https://github.com/SUSSdeveloper/SUSSprg)（SIGCOMM 2024 SUSS）
+> 原始上游仓库：[https://github.com/SUSSdeveloper/SUSSprg](https://github.com/SUSSdeveloper/SUSSprg)（SIGCOMM 2024 SUSS）  
+> 详细技术报告（面向队友与 AI Agent 快速上手）：[技术报告.md](./技术报告.md)
 
 基于 Linux 5.19.10（发送端 CUBIC，接收端 Reno），在同一内核中提供 3 组可一键切换的对照模式（`/sys/module/tcp_cubic/parameters/`）：
 
