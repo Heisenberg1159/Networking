@@ -61,12 +61,161 @@ void tcp_mstamp_refresh(struct tcp_sock *tp)
 static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 			   int push_one, gfp_t gfp);
 
+static void tcp_suss_release_pacing(struct sock *sk)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+
+	tp->suss_red_active = 0;
+	tp->suss_blue_rate = 0;
+	if (tp->suss_pacing_owned) {
+		tp->suss_pacing_owned = 0;
+		WRITE_ONCE(sk->sk_pacing_rate, tp->suss_saved_pacing_rate);
+		if (cmpxchg(&sk->sk_pacing_status, SK_PACING_NEEDED,
+			    SK_PACING_NONE) == SK_PACING_NEEDED) {
+			tp->tcp_wstamp_ns = tp->tcp_clock_cache;
+			if (hrtimer_try_to_cancel(&tp->pacing_timer) == 1)
+				__sock_put(sk);
+		}
+	}
+}
+
+void tcp_suss_set_blue_pacing(struct sock *sk, u64 rate)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	unsigned long clamped;
+
+	if (!tp->suss_ada || !rate)
+		return;
+	clamped = min_t(u64, rate, min(sk->sk_max_pacing_rate, ULONG_MAX - 1));
+	if (!clamped)
+		return;
+	tp->suss_blue_rate = clamped;
+	if (!tp->suss_pacing_owned) {
+		if (cmpxchg(&sk->sk_pacing_status, SK_PACING_NONE,
+			    SK_PACING_NEEDED) != SK_PACING_NONE)
+			return;
+		tp->suss_pacing_owned = 1;
+		tp->suss_saved_pacing_rate = READ_ONCE(sk->sk_pacing_rate);
+	}
+	if (!tp->suss_red_active)
+		WRITE_ONCE(sk->sk_pacing_rate, clamped);
+}
+EXPORT_SYMBOL_GPL(tcp_suss_set_blue_pacing);
+
+void tcp_suss_clock(struct sock *sk)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+
+	tp->suss_red_active = 0;
+	if (tp->suss_ada && tp->suss_pacing_owned &&
+	    tp->suss_blue_rate && tp->suss_state <= 2) {
+		WRITE_ONCE(sk->sk_pacing_rate, (unsigned long)tp->suss_blue_rate);
+		if (tp->suss_state == 2)
+			tp->suss_state = 1;
+		return;
+	}
+	tcp_suss_release_pacing(sk);
+	if (tp->suss_state == 2)
+		tp->suss_state = 1;
+}
+EXPORT_SYMBOL_GPL(tcp_suss_clock);
+
+static u32 suss_acked_bytes(u32 una, u32 head, u32 bytes)
+{
+	return after(una, head) ? min(una - head, bytes) : 0;
+}
+
+void tcp_suss_round_stats(struct sock *sk, enum tcp_suss_stop_reason reason)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	u32 blue_tail, blue_bytes;
+
+	if (!tp->suss_round)
+		return;
+
+	blue_tail = tp->suss_blue_frozen ? tp->suss_blue_tail_seq : tp->suss_data_end_seq;
+	if (!tp->suss_blue_frozen && tp->suss_sent_red_bytes &&
+	    before(tp->suss_red_head_seq, blue_tail))
+		blue_tail = tp->suss_red_head_seq;
+	blue_bytes = after(blue_tail, tp->suss_blue_head_seq) ?
+		     blue_tail - tp->suss_blue_head_seq : 0;
+
+	pr_info("SUSSmsg id=%u round_stats rnd=%u ada=%u approved=%u sent=%u acked=%u blue_bytes=%u blue_acked=%u insuff=%u paced=%u stop=%u flow=%u attempt=%u g4=%u retry=%u\n",
+		tp->suss_msg_id, tp->suss_round, tp->suss_ada,
+		tp->suss_approved_red_bytes, tp->suss_sent_red_bytes,
+		suss_acked_bytes(tp->snd_una, tp->suss_red_head_seq,
+				 tp->suss_sent_red_bytes),
+		blue_bytes, suss_acked_bytes(tp->snd_una, tp->suss_blue_head_seq,
+					     blue_bytes),
+		tp->suss_insuff, tp->suss_pacing_entered, reason,
+		tp->suss_flow_id, tp->suss_attempt, tp->suss_g4, tp->suss_retry);
+	tp->suss_round = 0;
+}
+EXPORT_SYMBOL_GPL(tcp_suss_round_stats);
+
+void tcp_suss_stop(struct sock *sk, enum tcp_suss_stop_reason reason)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+
+	if (tp->suss_state != 1 && tp->suss_state != 2)
+		return;
+	tcp_suss_release_pacing(sk);
+	if (tp->suss_state == 2)
+		tp->suss_state = 1;
+	tcp_suss_round_stats(sk, reason);
+	tp->suss_state = reason == SUSS_STOP_FIRST_FLIGHT ? 10 : 3;
+	tp->suss_nwin = 0;
+}
+EXPORT_SYMBOL_GPL(tcp_suss_stop);
+
+static bool suss_enter_pacing(struct sock *sk, u32 red_head)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+
+	if (tp->suss_ada && tp->suss_pacing_owned) {
+		if (sk->sk_pacing_status != SK_PACING_NEEDED)
+			return false;
+	} else {
+		if (cmpxchg(&sk->sk_pacing_status, SK_PACING_NONE,
+			    SK_PACING_NEEDED) != SK_PACING_NONE)
+			return false;
+		tp->suss_pacing_owned = 1;
+		tp->suss_saved_pacing_rate = READ_ONCE(sk->sk_pacing_rate);
+	}
+	tp->suss_pacing_entered = 1;
+	tp->suss_red_active = 1;
+	tp->suss_red_head_seq = red_head;
+	WRITE_ONCE(sk->sk_pacing_rate, (unsigned long)tp->suss_rate);
+	tp->tcp_wstamp_ns = tp->suss_ada ?
+		max(tp->tcp_wstamp_ns, tp->suss_pacing_start_ns) :
+		tp->suss_pacing_start_ns;
+	pr_info("SUSSmsg id=%u Switch to pacing mode. t=%llu Sport=%u c=%u i=%u\n",
+		tp->suss_msg_id, tp->tcp_mstamp, inet_sk(sk)->inet_sport,
+		tp->snd_cwnd, tcp_packets_in_flight(tp));
+	return true;
+}
+
 /* Account for new data that has been sent to the network. */
 static void tcp_event_new_data_sent(struct sock *sk, struct sk_buff *skb)
 {
 	struct inet_connection_sock *icsk = inet_csk(sk);
 	struct tcp_sock *tp = tcp_sk(sk);
 	unsigned int prior_packets = tp->packets_out;
+
+	if (tp->suss_round && skb->len &&
+	    !(tp->repair && tp->repair_queue == TCP_SEND_QUEUE))
+		tp->suss_data_end_seq = TCP_SKB_CB(skb)->seq + skb->len;
+
+	/* The legacy trigger skb was clocked. Only subsequent new payload
+	 * belongs to the red train. TCP sequence space also includes FIN.
+	 */
+	if (tp->suss_state == 2 &&
+	    (tp->suss_ada ? tp->suss_red_active : tp->suss_pacing_owned) &&
+	    skb->len &&
+	    !before(TCP_SKB_CB(skb)->seq, tp->suss_red_head_seq) &&
+	    sk->sk_pacing_status == SK_PACING_NEEDED &&
+	    !(tp->repair && tp->repair_queue == TCP_SEND_QUEUE))
+		tp->suss_sent_red_bytes += skb->len;
 
 	WRITE_ONCE(tp->snd_nxt, TCP_SKB_CB(skb)->end_seq);
 
@@ -1218,18 +1367,13 @@ static void tcp_update_skb_after_send(struct sock *sk, struct sk_buff *skb,
 	}
 	list_move_tail(&skb->tcp_tsorted_anchor, &tp->tsorted_sent_queue);
 /* suss start block	*/
-        if((tp->snd_cwnd < tp->suss_limit) && (tp->suss_state == 2) &&
-        (tp->snd_cwnd <= (tcp_packets_in_flight(tp)+tcp_skb_pcount(skb))))	//sometime sending is delayed in Ack clocking mode (e.g., because of small queue check)
-        {
-            tp->snd_cwnd  = tp->snd_cwnd + 2;
-            if (sk->sk_pacing_status == SK_PACING_NONE)
-            {
-		printk(KERN_INFO "SUSSmsg id=%u Switch to pacing mode. t=%llu Sport=%u c=%u i=%u", tp->suss_msg_id, tp->tcp_mstamp, inet_sk(sk)->inet_sport, tp->snd_cwnd, tcp_packets_in_flight(tp));
-                cmpxchg(&sk->sk_pacing_status, SK_PACING_NONE, SK_PACING_NEEDED);	//swtich to pacing mode
-                sk->sk_pacing_rate = tp->suss_rate;
-                tp->tcp_wstamp_ns = tp->suss_pacing_start_ns;
-            }
-        }
+	if (!tp->suss_ada && tp->suss_state == 2 &&
+	    tp->snd_cwnd < tp->suss_limit &&
+	    tp->snd_cwnd <= tcp_packets_in_flight(tp) + tcp_skb_pcount(skb)) {
+		tp->snd_cwnd += 2;
+		suss_enter_pacing(sk, TCP_SKB_CB(skb)->seq == tp->snd_nxt ?
+				  TCP_SKB_CB(skb)->end_seq : tp->snd_nxt);
+	}
 /* suss end block	*/
 }
 
@@ -2610,6 +2754,20 @@ void tcp_chrono_stop(struct sock *sk, const enum tcp_chrono type)
  * Returns true, if no segments are in flight and we have queued segments,
  * but cannot send anything now because of SWS or another problem.
  */
+static u32 suss_red_time_bytes(const struct tcp_sock *tp)
+{
+	u64 departure = max3(tp->tcp_clock_cache, tp->tcp_wstamp_ns,
+			    tp->suss_pacing_start_ns);
+
+	if (departure >= tp->suss_pacing_end_ns)
+		return 0;
+	/* rate * duration is bounded by the approved probe size in
+	 * byte-nanoseconds, plus integer rate rounding.
+	 */
+	return div64_u64((tp->suss_pacing_end_ns - departure) * tp->suss_rate,
+			 NSEC_PER_SEC);
+}
+
 static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 			   int push_one, gfp_t gfp)
 {
@@ -2624,7 +2782,7 @@ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 	sent_pkts = 0;
 
 	tcp_mstamp_refresh(tp);
-	if (!push_one) {
+	if (!push_one && !(tp->suss_ada && tp->suss_state == 2)) {
 		/* Do MTU probing. */
 		result = tcp_mtu_probe(sk);
 		if (!result) {
@@ -2637,6 +2795,8 @@ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 	max_segs = tcp_tso_segs(sk, mss_now);
 	while ((skb = tcp_send_head(sk))) {
 		unsigned int limit;
+		u32 red_limit = 0;
+		bool ada_red = tp->suss_ada && tp->suss_state == 2;
 
 		if (unlikely(tp->repair) && tp->repair_queue == TCP_SEND_QUEUE) {
 			/* "skb_mstamp_ns" is used as a start point for the retransmit timer */
@@ -2647,6 +2807,35 @@ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 			goto repair; /* Skip network transmission */
 		}
 
+		if (ada_red) {
+			u32 flight, time_bytes;
+			u32 wnd_end = tcp_wnd_end(tp);
+			u32 rwnd = after(wnd_end, tp->snd_nxt) ? wnd_end - tp->snd_nxt : 0;
+			u32 remaining = tp->suss_approved_red_bytes -
+					tp->suss_sent_red_bytes;
+
+			tcp_mstamp_refresh(tp);
+			flight = tcp_packets_in_flight(tp);
+			time_bytes = suss_red_time_bytes(tp);
+			/* Fill the normal window before adding any paced data. */
+			if (!remaining || !time_bytes || push_one == 2 ||
+			    (tp->suss_red_active &&
+			     (!flight || sk->sk_pacing_status != SK_PACING_NEEDED)) ||
+			    rwnd < min(skb->len, mss_now)) {
+				tcp_suss_clock(sk);
+			} else if (tp->suss_red_active ||
+				   (flight >= tcp_snd_cwnd(tp) &&
+				    flight < min(tp->suss_limit, tp->snd_cwnd_clamp) &&
+				    skb->len && tcp_snd_wnd_test(tp, skb, mss_now) &&
+				    suss_enter_pacing(sk, tp->snd_nxt))) {
+				red_limit = min3(time_bytes, remaining, rwnd);
+				if (red_limit < min(skb->len, mss_now)) {
+					tcp_suss_clock(sk);
+					red_limit = 0;
+				}
+			}
+		}
+
 		if (tcp_pacing_check(sk))
 			break;
 
@@ -2654,6 +2843,14 @@ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 		BUG_ON(!tso_segs);
 
 		cwnd_quota = tcp_cwnd_test(tp, skb);
+		if (red_limit) {
+			u32 flight = tcp_packets_in_flight(tp);
+			u32 limit_cwnd = min(tp->suss_limit, tp->snd_cwnd_clamp);
+
+			if (limit_cwnd > flight)
+				cwnd_quota = max_t(u32, cwnd_quota,
+						   limit_cwnd - flight);
+		}
 		if (!cwnd_quota) {
 			if (push_one == 2)
 				/* Force out a loss probe pkt. */
@@ -2673,7 +2870,7 @@ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 						      nonagle : TCP_NAGLE_PUSH))))
 				break;
 		} else {
-			if (!push_one &&
+			if (!push_one && !red_limit &&
 			    tcp_tso_should_defer(sk, skb, &is_cwnd_limited,
 						 &is_rwnd_limited, max_segs))
 			    if(!(inet_sk(sk)->inet_sport == 20480 && tp->suss_state == 2))	/* suss line	*/
@@ -2687,6 +2884,8 @@ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 							  cwnd_quota,
 							  max_segs),
 						    nonagle);
+		if (red_limit)
+			limit = min(limit, red_limit);
 
 		if (skb->len > limit &&
 		    unlikely(tso_fragment(sk, skb, limit, mss_now, gfp)))
@@ -2703,8 +2902,21 @@ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 		if (TCP_SKB_CB(skb)->end_seq == TCP_SKB_CB(skb)->seq)
 			break;
 
+		if (red_limit) {
+			tcp_mstamp_refresh(tp);
+			if (skb->len > suss_red_time_bytes(tp)) {
+				tcp_suss_clock(sk);
+				continue;
+			}
+		}
+
 		if (unlikely(tcp_transmit_skb(sk, skb, 1, gfp)))
 			break;
+
+		if (red_limit && tp->suss_state == 2)
+			tcp_snd_cwnd_set(tp, max(tcp_snd_cwnd(tp),
+						tcp_packets_in_flight(tp) +
+						tcp_skb_pcount(skb)));
 
 repair:
 		/* Advance the send_head.  This one is sent out.
@@ -2717,6 +2929,18 @@ repair:
 
 		if (push_one)
 			break;
+	}
+
+	if (tp->suss_ada && tp->suss_round) {
+		if (!tcp_send_head(sk) && sent_pkts &&
+		    tcp_packets_in_flight(tp) < tcp_snd_cwnd(tp)) {
+			tp->suss_blue_app_limited = 1;
+			tp->suss_app_limited_seq = tp->snd_nxt;
+		}
+		if (tp->suss_state == 2 &&
+		    (!tcp_send_head(sk) || is_rwnd_limited ||
+		     tp->suss_sent_red_bytes == tp->suss_approved_red_bytes))
+			tcp_suss_clock(sk);
 	}
 
 	if (is_rwnd_limited)
@@ -3227,6 +3451,8 @@ int __tcp_retransmit_skb(struct sock *sk, struct sk_buff *skb, int segs)
 		__NET_INC_STATS(sock_net(sk), LINUX_MIB_TCPSYNRETRANS);
 	tp->total_retrans += segs;
 	tp->bytes_retrans += skb->len;
+	if (tp->suss_ada)
+		tcp_suss_stop(sk, SUSS_STOP_LOSS);
 
 	/* make sure skb->data is aligned on arches that require it
 	 * and check if ack-trimming & collapsing extended the headroom
@@ -4053,6 +4279,8 @@ int tcp_write_wakeup(struct sock *sk, int mib)
 
 	if (sk->sk_state == TCP_CLOSE)
 		return -1;
+	if (tp->suss_ada && tp->suss_state == 2)
+		tcp_suss_clock(sk);
 
 	skb = tcp_send_head(sk);
 	if (skb && before(TCP_SKB_CB(skb)->seq, tcp_wnd_end(tp))) {

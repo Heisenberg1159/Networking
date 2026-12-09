@@ -1,3 +1,28 @@
+# AdaSUSS: BDP-Guided Soft-Landing Extension to SUSS (Linux 5.19.10)
+
+> **Upstream Source Repository / 原始代码仓库**：本项目基于 SIGCOMM 2024 论文 *SUSS: Improving TCP Performance by Speeding Up Slow-Start* 的官方开源仓库 [SUSSdeveloper/SUSSprg](https://github.com/SUSSdeveloper/SUSSprg)（基线提交 `66427c3`）进行改进与扩展。
+
+## AdaSUSS 改进摘要
+
+针对原版 SUSS 在真实 Web 分块写、低延迟链路、浅队列+竞争流+网卡卸载（TSO/GSO/GRO）以及通告窗口合规性四个维度的结构性缺陷，我们在 `sourceCode/linux-5.19.10/suss/` 中实现了 **AdaSUSS**（通过 `/sys/module/tcp_cubic/parameters/suss_ada=1` 一键切换，同时保留原版 SUSS 作为对照基线）：
+
+1. **闭环带宽与 BDP 估计**：结合实际连续发送区间 ACK 离散率与内核 `delivery_rate` 样本（下行 3:1 快跟踪），打破原版 `RTT > 10 ms` 限制（支持 `RTT >= 0.5 ms`）。
+2. **连续自适应增益 + BDP 软着陆**：以 $W_{\text{next}} = \min(0.85 \cdot \widehat{\text{BDP}}, 4 \cdot \text{flight})$ 替代原版“非 2 即 4”离散暴冲；触达目标 BDP 或轮中排队抬升（1.5–4.0 ms）时平稳交接给 CUBIC CA。
+3. **慢启动全程平滑 EDT Pacing**：消除原版“蓝包突发 + 25 ms 空等 + 红包突发”的割裂，天然适配 TSO/GSO/GRO。
+4. **执行感知重试 + 严格遵守真实 `rwnd`**：`app_limited`/分块停顿标记样本不足并自动恢复，强制关闭原版 `tcp_input.c:3578` 窗口伪造放大，并支持 `suss=2` 全端口启用。
+
+### 核心实验结果与图表
+
+完整实验脚本、单元测试与原始数据见 [experiments/README.md](./experiments/README.md)、[experiments/benchmark_adasuss.py](./experiments/benchmark_adasuss.py)、[experiments/plot_adasuss.py](./experiments/plot_adasuss.py) 与 [experiments/results/adasuss-final.csv](./experiments/results/adasuss-final.csv)。
+
+![FCT Comparison](./experiments/figures/fig1_fct_scenarios.png)
+
+![FCT vs Retransmissions and Competing-Flow Fairness](./experiments/figures/fig2_pareto_tradeoff.png)
+
+---
+
+# Original SUSS README
+
 # SUSS: Improving TCP Performance by Speeding Up Slow Start
 
 

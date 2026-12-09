@@ -924,7 +924,8 @@ static void tcp_update_pacing_rate(struct sock *sk)
 	 * without any lock. We want to make sure compiler wont store
 	 * intermediate values in this location.
 	 */
-	if(tp->suss_state != 2)	/* suss line	*/
+	if (tp->suss_state != 2 &&
+	    !(tp->suss_ada && tp->suss_pacing_owned))	/* suss line	*/
 	WRITE_ONCE(sk->sk_pacing_rate, min_t(u64, rate,
 					     sk->sk_max_pacing_rate));
 }
@@ -2157,8 +2158,7 @@ void tcp_enter_loss(struct sock *sk)
 		tcp_init_undo(tp);
 	}
 /* suss start block     */
-        if((tp->suss_state > 0 && tp->suss_state < 10) && tp->snd_cwnd < 40)
-            tp->suss_state = 10;
+	tcp_suss_stop(sk, SUSS_STOP_LOSS);
         printk(KERN_INFO "SUSSmsg id=%u Entered loss state. t=%llu Sport=%u cwnd=%u inf=%u state=%u loss=%u tcp_in_slow_start=%u", tp->suss_msg_id, tp->tcp_mstamp, inet_sk(sk)->inet_sport, tp->snd_cwnd, tcp_packets_in_flight(tp), tp->suss_state, tp->lost, tcp_in_slow_start(tp));
 /* suss end block	*/
 	tcp_snd_cwnd_set(tp, tcp_packets_in_flight(tp) + 1);
@@ -2614,7 +2614,8 @@ static bool tcp_try_undo_loss(struct sock *sk, bool frto_undo)
  *      But when SND_UNA is acked without further losses,
  *      slow starts cwnd up to ssthresh to speed up the recovery.
  */
-static void tcp_init_cwnd_reduction(struct sock *sk)
+static void tcp_init_cwnd_reduction(struct sock *sk,
+				    enum tcp_suss_stop_reason reason)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	u32 una = tp->snd_una - tp->snd_isn; /* suss line	*/
@@ -2629,8 +2630,10 @@ static void tcp_init_cwnd_reduction(struct sock *sk)
 	printk(KERN_INFO "SUSSmsg id=%u cwnd reduction. t=%llu Sport=%u cwnd=%u inf=%u state=%u d=%u loss=%u", tp->suss_msg_id, tp->tcp_mstamp, inet_sk(sk)->inet_sport, tp->snd_cwnd, tcp_packets_in_flight(tp), tp->suss_state, una, tp->lost);
 	if((tp->suss_state > 0) && (tp->suss_state < 9))
 	{
-	    if(tp->suss_state < 3)
-		tp->snd_cwnd = tcp_packets_in_flight(tp);
+	    if (tp->suss_state < 3) {
+		tcp_suss_stop(sk, reason);
+		tp->snd_cwnd = max(tcp_packets_in_flight(tp), 1U);
+	    }
 	    tp->suss_state = 9;
 	}
 /* suss end block	*/
@@ -2688,7 +2691,7 @@ void tcp_enter_cwr(struct sock *sk)
 	tp->prior_ssthresh = 0;
 	if (inet_csk(sk)->icsk_ca_state < TCP_CA_CWR) {
 		tp->undo_marker = 0;
-		tcp_init_cwnd_reduction(sk);
+		tcp_init_cwnd_reduction(sk, SUSS_STOP_ECN);
 		tcp_set_ca_state(sk, TCP_CA_CWR);
 	}
 }
@@ -2832,7 +2835,7 @@ void tcp_enter_recovery(struct sock *sk, bool ece_ack)
 	if (!tcp_in_cwnd_reduction(sk)) {
 		if (!ece_ack)
 			tp->prior_ssthresh = tcp_current_ssthresh(sk);
-		tcp_init_cwnd_reduction(sk);
+		tcp_init_cwnd_reduction(sk, ece_ack ? SUSS_STOP_ECN : SUSS_STOP_LOSS);
 	}
 	tcp_set_ca_state(sk, TCP_CA_Recovery);
 }
@@ -3575,12 +3578,9 @@ static int tcp_ack_update_window(struct sock *sk, const struct sk_buff *skb, u32
 	if (likely(!tcp_hdr(skb)->syn))
 		nwin <<= tp->rx_opt.snd_wscale;
 /* suss start block	*/
-	if((tp->suss_state == 1) || (tp->suss_state == 2))
+	if (tp->suss_rwnd_inflate && ((tp->suss_state == 1) || (tp->suss_state == 2)))
 	{
-	    u32 temp = (nwin << tp->suss_nwin);
-	    temp = min(temp, (unsigned int)(6291456 >> 1)); //6291456 is tcp_rmem's maximum value
-
-	    nwin = temp;
+	    nwin = min_t(u64, (u64)nwin << tp->suss_nwin, 6291456U >> 1);
 	}
 /* suss end block	*/
 
@@ -3722,7 +3722,7 @@ static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag)
 		/* ACK advances: there was a loss, so reduce cwnd. Reset
 		 * tlp_high_seq in tcp_init_cwnd_reduction()
 		 */
-		tcp_init_cwnd_reduction(sk);
+		tcp_init_cwnd_reduction(sk, SUSS_STOP_LOSS);
 		tcp_set_ca_state(sk, TCP_CA_CWR);
 		tcp_end_cwnd_reduction(sk);
 		tcp_try_keep_open(sk);
@@ -3902,6 +3902,9 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
 	tp->rcv_tstamp = tcp_jiffies32;
 	if (!prior_packets)
 		goto no_queue;
+
+	if (tp->suss_ada && (flag & FLAG_ECE))
+		tcp_suss_stop(sk, SUSS_STOP_ECN);
 
 	/* See if we can take anything off of the retransmit queue. */
 	flag |= tcp_clean_rtx_queue(sk, skb, prior_fack, prior_snd_una,

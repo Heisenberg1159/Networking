@@ -21,6 +21,23 @@
 #include <net/inet_timewait_sock.h>
 #include <uapi/linux/tcp.h>
 
+enum tcp_suss_stop_reason {
+	SUSS_CONTINUE,
+	SUSS_STOP_TRAIN,
+	SUSS_STOP_DELAY,
+	SUSS_STOP_ECN,
+	SUSS_STOP_LOSS,
+	SUSS_STOP_FIRST_FLIGHT,
+	SUSS_STOP_CLOSE,
+	SUSS_STOP_SLOW_START,
+	SUSS_STOP_BDP,
+};
+
+void tcp_suss_clock(struct sock *sk);
+void tcp_suss_set_blue_pacing(struct sock *sk, u64 rate);
+void tcp_suss_round_stats(struct sock *sk, enum tcp_suss_stop_reason reason);
+void tcp_suss_stop(struct sock *sk, enum tcp_suss_stop_reason reason);
+
 static inline struct tcphdr *tcp_hdr(const struct sk_buff *skb)
 {
 	return (struct tcphdr *)skb_transport_header(skb);
@@ -310,12 +327,38 @@ struct tcp_sock {
 	/* suss start block	*/
 	u8	suss_state	:4,	// This flag indicates the current state in which SUSS is operating.
 		suss_nwin	:3,	// Size of k (refer to Appendix A in the paper)
-		suss_unused	:1;
+		suss_red_active	:1;	// Red paced phase active in AdaSUSS
 	u32	suss_limit;		// Maximum of cwnd in the current RTT (see Fig. 7 in the paper)
 	u64	suss_pacing_start_ns;	// Starting time of the pacing period
 	u64	suss_rate;		// Sending rate in the pacing period
 	u32	snd_isn;		// Initial sequence number (is used for monitoring)
 	u8	suss_msg_id;		// Message id (is used for monitoring)
+	u8	suss_ada;		// 0=original SUSS, 1=AdaSUSS
+	u8	suss_round;
+	u8	suss_pacing_entered:1,	/* sticky until the round is reported */
+		suss_rwnd_inflate:1,
+		suss_insuff:1,
+		suss_blue_frozen:1,
+		suss_blue_app_limited:1,
+		suss_g4:1,
+		suss_retry:1,
+		suss_pacing_owned:1;
+	u32	suss_flow_id;
+	u32	suss_attempt;
+	u32	suss_approved_red_bytes;
+	u32	suss_sent_red_bytes;
+	u32	suss_red_head_seq;
+	u32	suss_blue_head_seq;
+	u32	suss_blue_tail_seq;	/* exclusive */
+	u32	suss_data_end_seq;	/* exclusive, excludes FIN */
+	u32	suss_blue_acked_bytes;
+	u32	suss_first_blue_ack_bytes;
+	u32	suss_app_limited_seq;
+	u64	suss_pacing_end_ns;
+	u64	suss_est_bw_bps;	// AdaSUSS smoothed bottleneck bandwidth (B/s)
+	u64	suss_blue_rate;		// AdaSUSS smooth blue-phase pacing rate (B/s)
+	u32	suss_bdp_pkts;		// AdaSUSS estimated BDP in MSS units
+	unsigned long suss_saved_pacing_rate;
 	/* suss end	block	*/
 
 	struct hrtimer	pacing_timer;
